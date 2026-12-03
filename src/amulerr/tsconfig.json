@@ -1,5 +1,5 @@
 {
-  "include": ["**/*.ts", "**/*.tsx", "eslint.config.js", "prettier.config.js", "vite.config.js", "src/amule-ec-node/ECDefs.mjs", "src/amule-ec-node/AmuleClient.mjs", "src/amule-ec-node/ECProtocol.mjs"],
+  "include": ["**/*.ts", "**/*.tsx", "eslint.config.js", "prettier.config.js", "vite.config.js", "src/amule-ec-node/ECDefs.mjs", "src/amule-ec-node/AmuleClient.mjs", "src/amule-ec-node/ECProtocol.mjs", "src/amule-ec-node/ECCrypt.mjs", "src/amule-ec-node/ECSrp.mjs"],
   
   "compilerOptions": {
     "target": "ES2022",

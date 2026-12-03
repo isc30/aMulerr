@@ -1,63 +1,121 @@
 "use strict";
 
-import { inspect } from 'util';
-import { Socket } from "net";
-import { createHash } from "crypto";
-import { EC_OPCODES, EC_TAGS, EC_TAG_TYPES, PROTOCOL_VERSION } from "./ECDefs.mjs";
+/**
+ * External Connections (EC) protocol codec and authentication state machine.
+ *
+ * Adapted to ESM from got3nks/amule-ec-node v3.0.0
+ * (https://github.com/got3nks/amule-ec-node).
+ *
+ * MIT License — Copyright (c) got3nks
+ */
+
+import { inspect } from 'node:util';
+import { Socket } from "node:net";
+import crypto from "node:crypto";
+import { EC_OPCODES, EC_TAGS, EC_TAG_TYPES, EC_FLAGS, EC_TAGCOUNT_SENTINEL, PROTOCOL_VERSION } from "./ECDefs.mjs";
+import * as ECCrypt from "./ECCrypt.mjs";
+import * as ECSrp from "./ECSrp.mjs";
 
 const DEBUG = false;
 
+const CLIENT_NAME = "amulerr";
+const CLIENT_VERSION = "1.0";
+
 class ECProtocol {
-  constructor(host = HOST, port = PORT, password = PASSWORD, options = {}) {
+  constructor(host = "127.0.0.1", port = 4712, password = "password", options = {}) {
     this.host = host;
     this.port = port;
     this.password = password;
     this.socket = null;
     this.bufferedData = Buffer.alloc(0);
-    this.manualClose = false;
+    // Set by close() and never cleared: a closed client must not come back.
+    this.closed = false;
+    this.autoReconnect = options.autoReconnect !== undefined ? options.autoReconnect : true;
     this.reconnecting = false;
+    this.cancelRetryDelay = null;
     this.pendingRequests = [];
     // Per-request timeout in ms (0 = disabled). Default 30s.
     this.requestTimeout = options.requestTimeout !== undefined ? options.requestTimeout : 30000;
     // Consecutive timeout counter — after 2 in a row, destroy socket to trigger reconnect
     this.consecutiveTimeouts = 0;
+    this.serverCapabilities = new Set();
+    this.txFlags = EC_FLAGS.EC_FLAG_BASE;
+    this.offeredCapabilities = options.offeredCapabilities !== undefined
+      ? options.offeredCapabilities
+      : ["EC_TAG_CAN_LARGE_TAG_COUNT"];
+    this.encryption = options.encryption !== undefined ? options.encryption : "require";
+    this.allowLegacyAuth = options.allowLegacyAuth !== undefined ? options.allowLegacyAuth : false;
+    if (!["prefer", "require", "off"].includes(this.encryption)) {
+      throw new Error(`Unknown encryption option: ${this.encryption}`);
+    }
+    this.aead = new ECCrypt.Session();
+    this.aeadTranscript = null;
+    this.srpAuthenticated = null;
+  }
+
+  legacyAuthPermitted() {
+    const peer = this.socket?.remoteAddress;
+    if (peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1") return true;
+    if (this.allowLegacyAuth === true) return true;
+    return Array.isArray(this.allowLegacyAuth) &&
+      (this.allowLegacyAuth.includes(this.host) || this.allowLegacyAuth.includes(peer));
+  }
+
+  get encryptionState() {
+    return this.aead.ready
+      ? { encrypted: true, cipher: this.aead.cipher, cipherName: this.aead.name }
+      : { encrypted: false, cipher: ECCrypt.CIPHER.NONE, cipherName: null };
+  }
+
+  hasCapability(tagName) {
+    return this.serverCapabilities.has(tagName);
   }
 
   async connect() {
     return new Promise((resolve, reject) => {
-      this.socket = new Socket();
+      const socket = new Socket();
+      this.socket = socket;
 
       const onError = (err) => reject(err);
-      this.socket.once("error", onError);
+      const onClose = () => reject(new Error("Connection closed before it was established"));
+      socket.once("error", onError);
+      socket.once("close", onClose);
 
-      this.socket.connect(this.port, this.host, () => {
+      socket.connect(this.port, this.host, () => {
         if (DEBUG) console.log("Connected to aMule EC interface");
-        this.socket.removeListener("error", onError);
-        this.setupSocketListeners();
+        socket.removeListener("error", onError);
+        socket.removeListener("close", onClose);
+        this.setupSocketListeners(socket);
         resolve();
       });
     });
   }
 
-  setupSocketListeners() {
-    this.socket.on("close", async () => {
+  shouldReconnect() {
+    return !this.closed && this.autoReconnect && !this.reconnecting;
+  }
+
+  setupSocketListeners(socket = this.socket) {
+    socket.on("close", async () => {
       this.rejectPendingRequests(new Error("Connection closed"));
 
-      if (this.manualClose === false && !this.reconnecting) {
+      if (this.shouldReconnect()) {
         console.warn("[ECProtocol] Connection closed. Attempting reconnect...");
-        await this.reconnect();
+        await this.reconnect().catch((err) =>
+          console.error("[ECProtocol] Reconnect aborted:", err.message));
       }
     });
 
-    this.socket.on("error", async (err) => {
+    socket.on("error", async (err) => {
       console.error("[ECProtocol] Socket error:", err.message);
 
       this.rejectPendingRequests(err);
 
-      if (!this.socket.destroyed) this.socket.destroy();
+      if (!socket.destroyed) socket.destroy();
 
-      if (!this.reconnecting) {
-        await this.reconnect();
+      if (this.shouldReconnect()) {
+        await this.reconnect().catch((e) =>
+          console.error("[ECProtocol] Reconnect aborted:", e.message));
       }
     });
   }
@@ -73,19 +131,37 @@ class ECProtocol {
   }
 
   close() {
+    this.closed = true;
+    if (this.cancelRetryDelay) this.cancelRetryDelay();
+    this.rejectPendingRequests(new Error("Connection manually closed"));
     if (this.socket) {
-      this.manualClose = true;
-      this.rejectPendingRequests(new Error("Connection manually closed"));
       this.socket.end();
       this.socket.destroy();
       this.socket = null;
     }
   }
 
-  async reconnect(retries = 6, delayMs = 10000) {
-    if (this.reconnecting) return;
+  backoffDelay(attempt, baseMs, maxMs) {
+    const ceiling = Math.min(maxMs, baseMs * 2 ** attempt);
+    return Math.round(ceiling / 2 + Math.random() * (ceiling / 2));
+  }
+
+  sleep(ms) {
+    return new Promise((resolve) => {
+      let timer = null;
+      const done = () => {
+        clearTimeout(timer);
+        this.cancelRetryDelay = null;
+        resolve();
+      };
+      timer = setTimeout(done, ms);
+      this.cancelRetryDelay = done;
+    });
+  }
+
+  async reconnect(retries = 8, baseDelayMs = 1000, maxDelayMs = 60000) {
+    if (this.reconnecting || this.closed) return false;
     this.reconnecting = true;
-    this.manualClose = false;
 
     if (this.socket) {
       this.rejectPendingRequests(new Error("Reconnecting"));
@@ -97,27 +173,59 @@ class ECProtocol {
     }
 
     for (let i = 0; i < retries; i++) {
+      if (this.closed) break;
       try {
         if (DEBUG) console.log(`[ECProtocol] Reconnection attempt ${i + 1}...`);
         await this.connect();
+        if (this.closed) break;
         if (DEBUG) console.log(`[ECProtocol] Authentication attempt ${i + 1}...`);
         await this.authenticate();
+        if (this.closed) break;
         console.log("[ECProtocol] Reconnected and authenticated successfully.");
         this.consecutiveTimeouts = 0;
         this.reconnecting = false;
         // Notify subclasses to clear incremental state (XOR buffers, update caches)
         if (typeof this.onReconnected === 'function') this.onReconnected();
-        return;
+        return true;
       } catch (err) {
+        if (this.closed) break;
         console.warn(`[ECProtocol] Reconnect attempt ${i + 1} failed:`, err.message);
         if (i < retries - 1) {
-          await new Promise(r => setTimeout(r, delayMs));
+          await this.sleep(this.backoffDelay(i, baseDelayMs, maxDelayMs));
         }
       }
     }
 
     this.reconnecting = false;
-    throw new Error("[ECProtocol] Unable to reconnect after multiple attempts.");
+    if (this.closed) {
+      if (this.socket) {
+        this.socket.destroy();
+        this.socket = null;
+      }
+      return false;
+    }
+    const err = new Error(`Unable to reconnect after ${retries} attempts`);
+    console.error(`[ECProtocol] ${err.message}`);
+    if (typeof this.onReconnectFailed === 'function') this.onReconnectFailed(err);
+    return false;
+  }
+
+  writeTagCount(count) {
+    const largeCount = (this.txFlags & EC_FLAGS.EC_FLAG_LARGE_TAG_COUNT) !== 0;
+    if (largeCount && count >= EC_TAGCOUNT_SENTINEL) {
+      const buf = Buffer.alloc(6);
+      buf.writeUInt16BE(EC_TAGCOUNT_SENTINEL, 0);
+      buf.writeUInt32BE(count, 2);
+      return buf;
+    }
+    if (count > EC_TAGCOUNT_SENTINEL) {
+      throw new Error(
+        `Cannot encode ${count} tags without EC_TAG_CAN_LARGE_TAG_COUNT (peer did not advertise it)`
+      );
+    }
+    const buf = Buffer.alloc(2);
+    buf.writeUInt16BE(count, 0);
+    return buf;
   }
 
   /*
@@ -134,9 +242,10 @@ class ECProtocol {
 
     // Build children block first
     let childrenContent = Buffer.alloc(0);
+    let countWidth = 0;
     if (hasChildren) {
-      const countBuf = Buffer.alloc(2);
-      countBuf.writeUInt16BE(children.length, 0);
+      const countBuf = this.writeTagCount(children.length);
+      countWidth = countBuf.length;
       const childBuffers = children.map(c =>
         this.createTag(c.tagId, c.tagType, c.value, c.children || [])
       );
@@ -177,6 +286,15 @@ class ECProtocol {
           // Port big-endian (network order)
           valueBuffer.writeUInt16BE(port, 4);
           break;
+        case EC_TAG_TYPES.EC_TAGTYPE_CUSTOM:
+          if (value === undefined || value === null) {
+            valueBuffer = Buffer.alloc(0);
+          } else if (Buffer.isBuffer(value)) {
+            valueBuffer = value;
+          } else {
+            throw new Error("A CUSTOM tag needs a Buffer");
+          }
+          break;
         case EC_TAG_TYPES.EC_TAGTYPE_HASH16:
           if (typeof value === "string") {
             // Assumes hexadecimal string format.
@@ -194,7 +312,7 @@ class ECProtocol {
 
     // Total payload length includes children + value
     let payloadLength = childrenContent.length + valueBuffer.length;
-    if (hasChildren) payloadLength = payloadLength - 2;
+    if (hasChildren) payloadLength = payloadLength - countWidth;
 
     const header = Buffer.alloc(7);
     header.writeUInt16BE(encodedTagId, 0); // 2 bytes: tag name
@@ -223,16 +341,22 @@ class ECProtocol {
    *  1-byte opcode, 2-byte tag count, then the tag buffers.
    */
   buildPacket(opcode, tags) {
-    // Transmission layer: 4 bytes flags (here fixed to 0x20)
+    // Transmission layer: 4 bytes flags
     const flags = Buffer.alloc(4);
-    flags.writeUInt32BE(0x20, 0);
+    flags.writeUInt32BE(this.txFlags, 0);
 
     // Build application layer.
     const opcodeBuf = Buffer.from([opcode]);
-    const tagCountBuf = Buffer.alloc(2);
-    tagCountBuf.writeUInt16BE(tags.length, 0);
+    const tagCountBuf = this.writeTagCount(tags.length);
     const tagsBuf = Buffer.concat(tags);
-    const appData = Buffer.concat([opcodeBuf, tagCountBuf, tagsBuf]);
+    let appData = Buffer.concat([opcodeBuf, tagCountBuf, tagsBuf]);
+
+    if (this.aead.txEnabled) {
+      appData = this.aead.seal(appData);
+      flags.writeUInt32BE(this.txFlags | EC_FLAGS.EC_FLAG_ENCRYPTED, 0);
+    } else {
+      this.aead.writeDone();
+    }
 
     // Payload length (application data) is written as 4 bytes.
     const lengthBuf = Buffer.alloc(4);
@@ -355,27 +479,56 @@ class ECProtocol {
    * - Then the application layer: 1-byte opcode, 2-byte tag count, then tags.
    */
   parsePacket(buffer) {
+    const flags = buffer.readUInt32BE(0);
+    const payloadLength = buffer.readUInt32BE(4);
+
+    let body = buffer.slice(8, 8 + payloadLength);
+    if ((flags & EC_FLAGS.EC_FLAG_ENCRYPTED) !== 0) {
+      if (!this.aead.ready) {
+        throw new Error("Received a sealed packet before the keys were installed");
+      }
+      body = this.aead.open(body);
+    } else if (this.aead.rxStrict) {
+      throw new Error("Received a plaintext packet on an encrypted connection");
+    }
+
     let offset = 0;
-    const flags = buffer.readUInt32BE(offset);
-    offset += 4;
-    const payloadLength = buffer.readUInt32BE(offset);
-    offset += 4;
-    const opcode = buffer.readUInt8(offset);
+    const opcode = body.readUInt8(offset);
     const opcodeStr = this.getKeyByValue(EC_OPCODES, opcode);
     offset += 1;
-    const tagCount = buffer.readUInt16BE(offset);
-    offset += 2;
+    const buf = body;
 
-    if (DEBUG) console.log('Processing tags of ', { flags, payloadLength, opcode, tagCount });
+    const largeCount = (flags & EC_FLAGS.EC_FLAG_LARGE_TAG_COUNT) !== 0;
+    const counted = this.readTagCount(buf, offset, largeCount);
+    const tagCount = counted.count;
+    offset = counted.newOffset;
+
+    if (DEBUG) console.log('Processing tags of ', { flags, payloadLength, opcode, tagCount, largeCount });
 
     let tags = [];
     for (let i = 0; i < tagCount; i++) {
-      const result = this.readTag(buffer, offset);
+      const result = this.readTag(buf, offset, largeCount);
       tags.push(result.tag);
       offset = result.newOffset;
     }
 
     return { flags, payloadLength, opcode, opcodeStr, tagCount, tags };
+  }
+
+  readTagCount(buffer, offset, largeCount) {
+    if (offset + 2 > buffer.length) {
+      throw new Error("Insufficient data for tag count.");
+    }
+    const count16 = buffer.readUInt16BE(offset);
+    offset += 2;
+    if (largeCount && count16 === EC_TAGCOUNT_SENTINEL) {
+      if (offset + 4 > buffer.length) {
+        throw new Error("Insufficient data for extended tag count.");
+      }
+      const count32 = buffer.readUInt32BE(offset);
+      return { count: count32, newOffset: offset + 4, width: 6 };
+    }
+    return { count: count16, newOffset: offset, width: 2 };
   }
 
   /*
@@ -389,7 +542,7 @@ class ECProtocol {
    * If the tag has children (lowest bit set), the payload begins with a 2-byte children count,
    * followed by each child (recursively), and then the tag's own value (if any).
    */
-  readTag(buffer, offset) {
+  readTag(buffer, offset, largeCount = false) {
     const start = offset;
 
     if (offset + 7 > buffer.length) {
@@ -410,20 +563,17 @@ class ECProtocol {
     let tagValue;
 
     if (hasChildren) {
-      // Read child count.
-      if (offset + 2 > buffer.length) {
-        throw new Error("Insufficient data for children count.");
-      }
-      const childCount = buffer.readUInt16BE(offset);
-      offset += 2;
+      const counted = this.readTagCount(buffer, offset, largeCount);
+      const childCount = counted.count;
+      offset = counted.newOffset;
       // Recursively read each child.
       for (let i = 0; i < childCount; i++) {
-        const result = this.readTag(buffer, offset);
+        const result = this.readTag(buffer, offset, largeCount);
         children.push(result.tag);
         offset = result.newOffset;
       }
       // The tag's own value is what remains of the payload.
-      const headerSize = 7 + 2; // tag header + children count field
+      const headerSize = 7 + counted.width; // tag header + children count field
       const consumed = offset - (start + headerSize);
       const valueLength = tagLen - consumed;
       if (valueLength < 0) {
@@ -480,6 +630,79 @@ class ECProtocol {
     return { tag, newOffset: offset };
   }
 
+  _recordServerCapabilities(authReply) {
+    this.serverCapabilities = new Set(
+      (authReply.tags || [])
+        .map((tag) => this.getKeyByValue(EC_TAGS, tag.tagId))
+        .filter((name) => name.startsWith("EC_TAG_CAN_"))
+    );
+    this.txFlags = EC_FLAGS.EC_FLAG_BASE;
+    if (this.serverCapabilities.has("EC_TAG_CAN_LARGE_TAG_COUNT")) {
+      this.txFlags |= EC_FLAGS.EC_FLAG_LARGE_TAG_COUNT;
+    }
+  }
+
+  async _finishSrpAuth({ srp, keyPair, clientNonce, tagOf }) {
+    const srpB = tagOf(EC_TAGS.EC_TAG_SRP_B);
+    const salt = tagOf(EC_TAGS.EC_TAG_SRP_SALT);
+    const profile = tagOf(EC_TAGS.EC_TAG_SRP_PROFILE);
+    const cipherTag = tagOf(EC_TAGS.EC_TAG_AEAD_CIPHER);
+    const serverNonce = tagOf(EC_TAGS.EC_TAG_AEAD_SERVER_NONCE);
+    const serverPubKey = tagOf(EC_TAGS.EC_TAG_AEAD_SERVER_PUBKEY);
+
+    if (!keyPair || !cipherTag || !serverNonce || !serverPubKey) {
+      throw new Error("Authentication failed: the core offered SRP without an encrypted channel");
+    }
+    if (!profile || !profile.equals(ECSrp.PROFILE)) {
+      throw new Error(
+        `Authentication failed: unsupported SRP profile ${profile ? profile.toString("hex") : "none"}`
+      );
+    }
+
+    const cipher = cipherTag.readUInt8(0);
+    const transcript = ECCrypt.buildTranscript(
+      ECCrypt.OFFERED_CIPHERS, cipher, clientNonce, serverNonce, keyPair.publicKey, serverPubKey
+    );
+    this.aead.install({
+      shared: ECCrypt.agree(keyPair.privateKey, serverPubKey),
+      cipher, clientNonce, serverNonce, transcript
+    });
+    this.aeadTranscript = transcript;
+    this.aead.txEnabled = true;
+    this.srpAuthenticated = true;
+
+    const { M1, M2 } = ECSrp.clientProof({
+      a: srp.a, A: srp.A, B: srpB, seed: ECSrp.passwordSeed(this.password),
+      salt, credential: ECSrp.CREDENTIAL.PASSWORD, transcript
+    });
+
+    const authReply = await this.sendPacket(EC_OPCODES.EC_OP_AUTH_PASSWD, [
+      this.createTag(EC_TAGS.EC_TAG_SRP_M1, EC_TAG_TYPES.EC_TAGTYPE_CUSTOM, M1)
+    ]);
+
+    if (authReply.opcode !== EC_OPCODES.EC_OP_AUTH_OK) {
+      this.aead.reset();
+      const reason = authReply.tags?.find((t) => t.tagId === EC_TAGS.EC_TAG_STRING)?.humanValue
+        || "unknown reason";
+      throw new Error(
+        `Authentication failed (opcode: 0x${authReply.opcode.toString(16)}): ${reason}`
+      );
+    }
+
+    const gotM2 = authReply.tags?.find((t) => t.tagId === EC_TAGS.EC_TAG_SRP_M2)?.value;
+    if (!ECCrypt.constantTimeEquals(gotM2, M2)) {
+      this.aead.reset();
+      throw new Error("Authentication failed: the core's SRP proof did not match");
+    }
+    this.aead.rxStrict = true;
+
+    this._recordServerCapabilities(authReply);
+    if (DEBUG) {
+      console.log("[ECProtocol] SRP login over", this.aead.name,
+        "| capabilities:", [...this.serverCapabilities]);
+    }
+  }
+
   /*
    * Authentication flow.
    */
@@ -490,12 +713,12 @@ class ECProtocol {
     const clientNameTag = this.createTag(
       EC_TAGS.EC_TAG_CLIENT_NAME,
       EC_TAG_TYPES.EC_TAGTYPE_STRING,
-      "amulerr"
+      CLIENT_NAME
     );
     const clientVerTag = this.createTag(
       EC_TAGS.EC_TAG_CLIENT_VERSION,
       EC_TAG_TYPES.EC_TAGTYPE_STRING,
-      "1.0"
+      CLIENT_VERSION
     );
     const protocolVerTag = this.createTag(
       EC_TAGS.EC_TAG_PROTOCOL_VERSION,
@@ -503,10 +726,43 @@ class ECProtocol {
       PROTOCOL_VERSION.EC_CURRENT_PROTOCOL_VERSION
     );
 
+    const offeredCapabilities = this.offeredCapabilities.map((name) =>
+      this.createTag(EC_TAGS[name], EC_TAG_TYPES.EC_TAGTYPE_UINT8, 0)
+    );
+
+    this.srpAuthenticated = null;
+    this.aead.reset();
+    let aeadOffer = [];
+    let keyPair = null;
+    let clientNonce = null;
+    if (this.encryption !== "off") {
+      keyPair = ECCrypt.generateKeyPair();
+      clientNonce = crypto.randomBytes(ECCrypt.NONCE_TAG_LEN);
+      const raw = (tagId, buf) => this.createTag(tagId, EC_TAG_TYPES.EC_TAGTYPE_CUSTOM, buf);
+      aeadOffer = [
+        raw(EC_TAGS.EC_TAG_CAN_AEAD, Buffer.from(ECCrypt.OFFERED_CIPHERS)),
+        raw(EC_TAGS.EC_TAG_AEAD_CLIENT_NONCE, clientNonce),
+        raw(EC_TAGS.EC_TAG_AEAD_CLIENT_PUBKEY, keyPair.publicKey)
+      ];
+    }
+
+    const srp = ECSrp.createClientSession();
+    const srpOffer = [
+      this.createTag(EC_TAGS.EC_TAG_SRP_A, EC_TAG_TYPES.EC_TAGTYPE_CUSTOM, ECSrp.pad(srp.A)),
+      this.createTag(
+        EC_TAGS.EC_TAG_SRP_CREDENTIAL,
+        EC_TAG_TYPES.EC_TAGTYPE_CUSTOM,
+        Buffer.from([ECSrp.CREDENTIAL.PASSWORD])
+      )
+    ];
+
     const saltResponse = await this.sendPacket(EC_OPCODES.EC_OP_AUTH_REQ, [
       clientNameTag,
       clientVerTag,
       protocolVerTag,
+      ...offeredCapabilities,
+      ...aeadOffer,
+      ...srpOffer
     ]);
 
     // Step 2: Make sure we received the salt.
@@ -516,22 +772,62 @@ class ECProtocol {
         `Authentication failed at salt exchange (opcode: 0x${saltResponse.opcode.toString(16)}): ${reason}`
       );
     }
-    const saltBuffer = saltResponse.tags[0].value;
+    const tagOf = (tagId) => saltResponse.tags.find((t) => t.tagId === tagId)?.value;
+
+    const srpB = tagOf(EC_TAGS.EC_TAG_SRP_B);
+    if (srpB) {
+      return this._finishSrpAuth({ srp, keyPair, clientNonce, tagOf });
+    }
+
+    this.srpAuthenticated = false;
+    if (!this.legacyAuthPermitted()) {
+      throw new Error(
+        "Authentication failed: this core does not offer SRP, and the pre-SRP password " +
+        "challenge is offline-crackable by whoever chose the salt. Pass " +
+        `allowLegacyAuth: ['${this.host}'] to permit it for this host.`
+      );
+    }
+
+    const saltTag = saltResponse.tags.find((t) => t.tagId === EC_TAGS.EC_TAG_PASSWD_SALT);
+    if (!saltTag) {
+      throw new Error("Authentication failed: the salt reply carried no EC_TAG_PASSWD_SALT");
+    }
     // aMule formats the salt as %lX (uppercase hex, no leading zeros) from a uint64.
     // We must match: read as BigInt, convert to uppercase hex without leading zeros.
-    const saltValue = saltBuffer.readBigUInt64BE(0);
+    const saltValue = saltTag.value.readBigUInt64BE(0);
     const hexSalt = saltValue.toString(16).toUpperCase();
-    //console.log("Received salt:", hexSalt);
 
     // Step 3: Compute the password hash.
-    const hashedSalt = createHash("md5").update(hexSalt).digest("hex");
-    const hashedPass = createHash("md5")
+    const hashedSalt = crypto.createHash("md5").update(hexSalt).digest("hex");
+    const hashedPass = crypto.createHash("md5")
       .update(this.password)
       .digest("hex");
-    const passwdHash = createHash("md5")
+    const passwdHash = crypto.createHash("md5")
       .update(hashedPass + hashedSalt)
       .digest("hex");
-    //console.log("Computed password hash:", passwdHash);
+
+    const cipherTag = tagOf(EC_TAGS.EC_TAG_AEAD_CIPHER);
+    const serverNonce = tagOf(EC_TAGS.EC_TAG_AEAD_SERVER_NONCE);
+    const serverPubKey = tagOf(EC_TAGS.EC_TAG_AEAD_SERVER_PUBKEY);
+    let credential = null;
+
+    if (keyPair && cipherTag && serverNonce && serverPubKey) {
+      const cipher = cipherTag.readUInt8(0);
+      const transcript = ECCrypt.buildTranscript(
+        ECCrypt.OFFERED_CIPHERS, cipher, clientNonce, serverNonce,
+        keyPair.publicKey, serverPubKey
+      );
+      this.aead.install({
+        shared: ECCrypt.agree(keyPair.privateKey, serverPubKey),
+        cipher, clientNonce, serverNonce, transcript
+      });
+      this.aeadTranscript = transcript;
+      credential = Buffer.from(hashedPass.toLowerCase(), "ascii");
+      this.aead.armAfterNextWrite();
+      if (DEBUG) console.log(`[ECProtocol] Encrypted channel: ${this.aead.name}`);
+    } else if (this.encryption === "require") {
+      throw new Error("Authentication failed: the core did not negotiate an encrypted channel");
+    }
 
     // Step 4: Send the AUTH_PASSWD packet.
     const passwdTag = this.createTag(
@@ -539,12 +835,36 @@ class ECProtocol {
       EC_TAG_TYPES.EC_TAGTYPE_HASH16,
       passwdHash
     );
+    const passwdTags = [passwdTag];
+    if (this.aead.ready) {
+      passwdTags.push(this.createTag(
+        EC_TAGS.EC_TAG_AEAD_CLIENT_CONFIRM,
+        EC_TAG_TYPES.EC_TAGTYPE_CUSTOM,
+        ECCrypt.confirmTag(credential, this.aeadTranscript, "ec-confirm-client")
+      ));
+    }
 
-    const authReply = await this.sendPacket(EC_OPCODES.EC_OP_AUTH_PASSWD, [passwdTag]);
+    const authReply = await this.sendPacket(EC_OPCODES.EC_OP_AUTH_PASSWD, passwdTags);
 
     // Step 5: Check the server's response.
     if (authReply.opcode === EC_OPCODES.EC_OP_AUTH_OK) {
-      if (DEBUG) console.log("Authentication successful");
+      this._recordServerCapabilities(authReply);
+
+      if (this.aead.ready) {
+        const got = (authReply.tags || [])
+          .find((t) => t.tagId === EC_TAGS.EC_TAG_AEAD_SERVER_CONFIRM)?.value;
+        const want = ECCrypt.confirmTag(credential, this.aeadTranscript, "ec-confirm-server");
+        if (!ECCrypt.constantTimeEquals(got, want)) {
+          this.aead.reset();
+          throw new Error("Authentication failed: the core's key confirmation did not match");
+        }
+        this.aead.rxStrict = true;
+      }
+
+      if (DEBUG) {
+        console.log("Authentication successful, capabilities:", [...this.serverCapabilities],
+          "txFlags:", this.txFlags, "cipher:", this.aead.name || "none");
+      }
     } else {
       const reason = authReply.tags?.[0]?.humanValue || 'unknown reason';
       throw new Error(
