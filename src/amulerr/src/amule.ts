@@ -17,7 +17,12 @@ declare global {
 
 
 export async function useAmule<T>(fn: (client: AmuleClient) => T) {
-    const amuleClient = new AmuleClient(process.env.AMULE_HOST, parseInt(process.env.AMULE_PORT), process.env.AMULE_PWD);
+    const amuleClient = new AmuleClient(
+        process.env.AMULE_HOST,
+        parseInt(process.env.AMULE_PORT),
+        process.env.AMULE_PWD,
+        { encryption: 'prefer', allowLegacyAuth: true, autoReconnect: false },
+    );
     try {
         await amuleClient.connect();
         return await fn(amuleClient)
